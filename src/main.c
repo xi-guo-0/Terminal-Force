@@ -2,6 +2,8 @@
 #include <curses.h>
 #include <math.h>
 #include <stdbool.h>
+#include <stdlib.h>
+#include <time.h>
 
 #define MAP_W 120
 #define MAP_H 28
@@ -9,6 +11,12 @@
 #define MAX_BULLETS 128
 #define BULLET_SPEED 20.0f
 #define SHOOT_COOLDOWN_FRAMES 6
+
+#define MAX_ENEMIES 64
+#define ENEMY_SPEED 2.5f
+#define ENEMY_SPAWN_FRAMES 120
+
+#define INVULN_FRAMES 60
 
 // Player bounds are treated as a small AABB within a tile
 static const float P_HX = 0.30f; // half width in tiles
@@ -32,6 +40,10 @@ typedef struct {
   int v_intent_timer; // frames to keep vertical intent
   int face_dir;       // last facing: -1 left, +1 right
   int shoot_cd;       // shoot cooldown frames
+  int score;          // score
+  int lives;          // lives remaining
+  int inv_frames;     // player invulnerability frames
+  int enemy_spawn_cd; // frames until next enemy spawn
 } Game;
 
 typedef struct {
@@ -41,6 +53,18 @@ typedef struct {
 } Bullet;
 
 static Bullet g_bullets[MAX_BULLETS];
+
+typedef struct {
+  int active;
+  float x, y;   // center position
+  float vx, vy; // velocity
+  int hp;
+} Enemy;
+
+static Enemy g_enemies[MAX_ENEMIES];
+
+static const float EN_HX = 0.30f;
+static const float EN_HY = 0.45f;
 
 static char g_map[MAP_H][MAP_W];
 
@@ -140,11 +164,19 @@ static void game_init(Game *g) {
   g->v_intent_timer = 0;
   g->face_dir = +1;
   g->shoot_cd = 0;
+  g->score = 0;
+  g->lives = 3;
+  g->inv_frames = 0;
+  g->enemy_spawn_cd = ENEMY_SPAWN_FRAMES;
 
   build_level();
 
   for (int i = 0; i < MAX_BULLETS; ++i)
     g_bullets[i].active = 0;
+  for (int i = 0; i < MAX_ENEMIES; ++i)
+    g_enemies[i].active = 0;
+
+  srand((unsigned)time(NULL));
 }
 
 // Horizontal sweep-and-resolve against solid tiles
@@ -215,6 +247,38 @@ static void spawn_bullet(float x, float y, float dx, float dy) {
       g_bullets[i].vx = dx * BULLET_SPEED;
       g_bullets[i].vy = dy * BULLET_SPEED;
       break;
+    }
+  }
+}
+
+static bool aabb_overlap(float ax, float ay, float ahx, float ahy, float bx,
+                         float by, float bhx, float bhy) {
+  return (fabsf(ax - bx) <= (ahx + bhx)) && (fabsf(ay - by) <= (ahy + bhy));
+}
+
+static void enemy_spawn_near_camera(Game *g) {
+  int attempts = 20;
+  while (attempts-- > 0) {
+    int minx = g->camx + 4;
+    int maxx = g->camx + g->view_w - 5;
+    if (maxx <= minx)
+      return;
+    int sx = minx + rand() % (maxx - minx);
+    // Find ground at sx: look for first solid from top, ensure space above
+    for (int y = 1; y < MAP_H - 1; ++y) {
+      if (g_map[y][sx] == '#' && g_map[y - 1][sx] == ' ') {
+        for (int i = 0; i < MAX_ENEMIES; ++i) {
+          if (!g_enemies[i].active) {
+            g_enemies[i].active = 1;
+            g_enemies[i].x = (float)sx;
+            g_enemies[i].y = (float)y - EN_HY - 1e-3f; // stand on platform
+            g_enemies[i].vx = (rand() & 1) ? ENEMY_SPEED : -ENEMY_SPEED;
+            g_enemies[i].vy = 0.0f;
+            g_enemies[i].hp = 1;
+            return;
+          }
+        }
+      }
     }
   }
 }
@@ -307,6 +371,10 @@ static void update(Game *g) {
     g->v_intent_timer--;
   if (g->shoot_cd > 0)
     g->shoot_cd--;
+  if (g->inv_frames > 0)
+    g->inv_frames--;
+  if (g->enemy_spawn_cd > 0)
+    g->enemy_spawn_cd--;
 
   // Horizontal acceleration/drag
   const float MAX_RUN = 14.0f;     // tiles/sec
@@ -401,6 +469,144 @@ static void update(Game *g) {
       b->active = 0;
     }
   }
+
+  // Enemy spawn control
+  if (g->enemy_spawn_cd <= 0) {
+    enemy_spawn_near_camera(g);
+    g->enemy_spawn_cd = ENEMY_SPAWN_FRAMES;
+  }
+
+  // Enemies update (gravity, walk, collisions)
+  for (int i = 0; i < MAX_ENEMIES; ++i) {
+    Enemy *e = &g_enemies[i];
+    if (!e->active)
+      continue;
+
+    // Gravity
+    e->vy += GRAVITY * dt;
+    if (e->vy > MAX_FALL_SPEED)
+      e->vy = MAX_FALL_SPEED;
+
+    // Horizontal step and collision
+    float new_ex = e->x + e->vx * dt;
+    if (e->vx > 0) {
+      int right = (int)floorf(new_ex + EN_HX);
+      int y0 = (int)floorf(e->y - EN_HY + 1e-4f);
+      int y1 = (int)floorf(e->y + EN_HY - 1e-4f);
+      bool blocked = false;
+      for (int y = y0; y <= y1; ++y) {
+        if (is_solid(right, y)) {
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked) {
+        new_ex = (float)right - EN_HX - 1e-4f;
+        e->vx = -ENEMY_SPEED;
+      }
+    } else if (e->vx < 0) {
+      int left = (int)floorf(new_ex - EN_HX);
+      int y0 = (int)floorf(e->y - EN_HY + 1e-4f);
+      int y1 = (int)floorf(e->y + EN_HY - 1e-4f);
+      bool blocked = false;
+      for (int y = y0; y <= y1; ++y) {
+        if (is_solid(left, y)) {
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked) {
+        new_ex = (float)(left + 1) + EN_HX + 1e-4f;
+        e->vx = ENEMY_SPEED;
+      }
+    }
+
+    // Edge check: if no floor ahead, turn around
+    if (e->vx != 0) {
+      int dir = (e->vx > 0) ? 1 : -1;
+      int ahead_x = (int)floorf((e->x + dir * (EN_HX + 0.1f)));
+      int floor_y = (int)floorf(e->y + EN_HY + 0.2f);
+      if (!is_solid(ahead_x, floor_y)) {
+        e->vx = -e->vx;
+      }
+    }
+    e->x = clampf(new_ex, EN_HX, (float)MAP_W - 1 - EN_HX);
+
+    // Vertical movement and collision
+    float new_ey = e->y + e->vy * dt;
+    if (e->vy > 0) {
+      int yb = (int)floorf(new_ey + EN_HY);
+      int x0 = (int)floorf(e->x - EN_HX + 1e-4f);
+      int x1 = (int)floorf(e->x + EN_HX - 1e-4f);
+      bool blocked = false;
+      for (int x = x0; x <= x1; ++x) {
+        if (is_solid(x, yb)) {
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked) {
+        new_ey = (float)yb - EN_HY - 1e-4f;
+        e->vy = 0.0f;
+      }
+    } else if (e->vy < 0) {
+      int yt = (int)floorf(new_ey - EN_HY);
+      int x0 = (int)floorf(e->x - EN_HX + 1e-4f);
+      int x1 = (int)floorf(e->x + EN_HX - 1e-4f);
+      bool blocked = false;
+      for (int x = x0; x <= x1; ++x) {
+        if (is_solid(x, yt)) {
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked) {
+        new_ey = (float)(yt + 1) + EN_HY + 1e-4f;
+        e->vy = 0.0f;
+      }
+    }
+    e->y = clampf(new_ey, EN_HY, (float)MAP_H - 1 - EN_HY);
+  }
+
+  // Bullet vs Enemy collisions
+  for (int i = 0; i < MAX_ENEMIES; ++i) {
+    Enemy *e = &g_enemies[i];
+    if (!e->active)
+      continue;
+    for (int b = 0; b < MAX_BULLETS; ++b) {
+      Bullet *bu = &g_bullets[b];
+      if (!bu->active)
+        continue;
+      if (aabb_overlap(bu->x, bu->y, 0.2f, 0.2f, e->x, e->y, EN_HX, EN_HY)) {
+        bu->active = 0;
+        e->hp -= 1;
+        if (e->hp <= 0) {
+          e->active = 0;
+          g->score += 10;
+        }
+      }
+    }
+  }
+
+  // Player vs Enemy collisions
+  if (g->inv_frames == 0) {
+    for (int i = 0; i < MAX_ENEMIES; ++i) {
+      Enemy *e = &g_enemies[i];
+      if (!e->active)
+        continue;
+      if (aabb_overlap(g->px, g->py, P_HX, P_HY, e->x, e->y, EN_HX, EN_HY)) {
+        g->lives -= 1;
+        g->inv_frames = INVULN_FRAMES;
+        // Knockback a bit
+        g->vx = (g->px < e->x) ? -8.0f : 8.0f;
+        g->vy = -8.0f;
+        if (g->lives <= 0) {
+          g->running = 0;
+        }
+        break;
+      }
+    }
+  }
 }
 
 static void render(Game *g) {
@@ -438,11 +644,24 @@ static void render(Game *g) {
     }
   }
 
+  // Draw enemies
+  for (int i = 0; i < MAX_ENEMIES; ++i) {
+    Enemy *e = &g_enemies[i];
+    if (!e->active)
+      continue;
+    int sx = (int)floorf(e->x) - g->camx + 1;
+    int sy = (int)floorf(e->y) - g->camy + 1;
+    if (sx >= 1 && sx < g->w - 1 && sy >= 1 && sy < g->h - 1) {
+      mvaddch(sy, sx, 'E');
+    }
+  }
+
   // Draw player at floored world coords so it appears above tiles
   int spx = (int)floorf(g->px) - g->camx + 1;
   int spy = (int)floorf(g->py) - g->camy + 1;
   if (spx >= 1 && spx < g->w - 1 && spy >= 1 && spy < g->h - 1) {
-    mvaddch(spy, spx, '@');
+    if ((g->inv_frames / 4) % 2 == 0)
+      mvaddch(spy, spx, '@');
   }
 
   // Draw bullets
@@ -466,8 +685,9 @@ static void render(Game *g) {
     }
   }
 
-  // Grounded indicator
+  // HUD: grounded, score, lives
   mvprintw(g->h - 1, 2, g->on_ground ? "GROUND" : "AIR   ");
+  mvprintw(0, g->w - 26, "Score:%5d  Lives:%d", g->score, g->lives);
 
   refresh();
 }
