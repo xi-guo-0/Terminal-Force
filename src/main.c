@@ -6,6 +6,10 @@
 #define MAP_W 120
 #define MAP_H 28
 
+#define MAX_BULLETS 128
+#define BULLET_SPEED 20.0f
+#define SHOOT_COOLDOWN_FRAMES 6
+
 // Player bounds are treated as a small AABB within a tile
 static const float P_HX = 0.30f; // half width in tiles
 static const float P_HY = 0.45f; // half height in tiles
@@ -24,7 +28,19 @@ typedef struct {
   bool on_ground;     // grounded state
   int intent_dir;     // last horizontal intent: -1, 0, +1
   int intent_timer;   // frames to keep intent (buffer for simultaneous jump)
+  int v_intent;       // vertical intent: +1 up, -1 down, 0 none
+  int v_intent_timer; // frames to keep vertical intent
+  int face_dir;       // last facing: -1 left, +1 right
+  int shoot_cd;       // shoot cooldown frames
 } Game;
+
+typedef struct {
+  int active;
+  float x, y;   // world position (tiles)
+  float vx, vy; // velocity (tiles/s)
+} Bullet;
+
+static Bullet g_bullets[MAX_BULLETS];
 
 static char g_map[MAP_H][MAP_W];
 
@@ -120,8 +136,15 @@ static void game_init(Game *g) {
   g->on_ground = false;
   g->intent_dir = 0;
   g->intent_timer = 0;
+  g->v_intent = 0;
+  g->v_intent_timer = 0;
+  g->face_dir = +1;
+  g->shoot_cd = 0;
 
   build_level();
+
+  for (int i = 0; i < MAX_BULLETS; ++i)
+    g_bullets[i].active = 0;
 }
 
 // Horizontal sweep-and-resolve against solid tiles
@@ -161,9 +184,46 @@ static void resolve_horizontal(Game *g, float dt) {
   g->px = clampf(new_px, P_HX, (float)MAP_W - 1 - P_HX);
 }
 
+static void spawn_bullet(float x, float y, float dx, float dy) {
+  float len = sqrtf(dx * dx + dy * dy);
+  if (len <= 0.0001f)
+    return;
+  dx /= len;
+  dy /= len;
+
+  // Step out from the player's center until just before a solid tile
+  // This prevents immediate despawn when shooting into ground/ceilings/walls.
+  const float MAX_OFFSET = 1.2f; // tiles
+  const float STEP = 0.1f;       // tiles per probe
+  float last_x = x, last_y = y;
+  for (float t = 0.0f; t <= MAX_OFFSET; t += STEP) {
+    float px = x + dx * t;
+    float py = y + dy * t;
+    int tx = (int)floorf(px);
+    int ty = (int)floorf(py);
+    if (is_solid(tx, ty))
+      break; // stop before solid
+    last_x = px;
+    last_y = py;
+  }
+
+  for (int i = 0; i < MAX_BULLETS; ++i) {
+    if (!g_bullets[i].active) {
+      g_bullets[i].active = 1;
+      g_bullets[i].x = last_x;
+      g_bullets[i].y = last_y;
+      g_bullets[i].vx = dx * BULLET_SPEED;
+      g_bullets[i].vy = dy * BULLET_SPEED;
+      break;
+    }
+  }
+}
+
 static void handle_input(Game *g) {
   bool jump_pressed = false;
   int move_dir = 0; // -1 left, +1 right
+  bool shoot_pressed = false;
+  int aim_v = 0; // +1 up, -1 down
 
   int ch;
   while ((ch = getch()) != ERR) {
@@ -186,15 +246,35 @@ static void handle_input(Game *g) {
     case 'K':
       jump_pressed = true;
       break;
+    case KEY_UP:
+    case 'w':
+    case 'W':
+      aim_v = -1; // up is negative Y in screen coords
+      break;
+    case KEY_DOWN:
+    case 's':
+    case 'S':
+      aim_v = +1; // down is positive Y
+      break;
+    case 'j':
+    case 'J':
+      shoot_pressed = true;
+      break;
     default:
       break;
     }
   }
 
-  // Buffer horizontal intent briefly to allow simultaneous K + direction
+  // Buffer horizontal intent briefly to allow simultaneous K/J + direction
   if (move_dir != 0) {
     g->intent_dir = move_dir;
-    g->intent_timer = 10; // ~166ms at 60 FPS
+    g->intent_timer = 45; // ~750ms at 60 FPS (aim memory)
+    g->face_dir = move_dir;
+  }
+  // Buffer vertical intent for aiming
+  if (aim_v != 0) {
+    g->v_intent = aim_v;
+    g->v_intent_timer = 45; // ~750ms
   }
 
   // Jump if grounded
@@ -206,6 +286,16 @@ static void handle_input(Game *g) {
       g->vx = 12.0f * (float)g->intent_dir;
     }
   }
+
+  // Shoot in 8 directions using recent aim inputs per-axis
+  if (shoot_pressed && g->shoot_cd <= 0) {
+    int ax = (g->intent_timer > 0) ? g->intent_dir : 0; // -1, 0, +1
+    int ay = (g->v_intent_timer > 0) ? g->v_intent : 0; // -1 up, +1 down
+    if (ax == 0 && ay == 0)
+      ax = g->face_dir; // default horizontal
+    spawn_bullet(g->px, g->py, (float)ax, (float)ay);
+    g->shoot_cd = SHOOT_COOLDOWN_FRAMES;
+  }
 }
 
 static void update(Game *g) {
@@ -213,6 +303,10 @@ static void update(Game *g) {
   const float dt = 1.0f / 60.0f;
   if (g->intent_timer > 0)
     g->intent_timer--;
+  if (g->v_intent_timer > 0)
+    g->v_intent_timer--;
+  if (g->shoot_cd > 0)
+    g->shoot_cd--;
 
   // Horizontal acceleration/drag
   const float MAX_RUN = 14.0f;     // tiles/sec
@@ -293,6 +387,20 @@ static void update(Game *g) {
   // Clamp to world
   new_py = clampf(new_py, P_HY, (float)MAP_H - 1 - P_HY);
   g->py = new_py;
+
+  // Bullets update
+  for (int i = 0; i < MAX_BULLETS; ++i) {
+    Bullet *b = &g_bullets[i];
+    if (!b->active)
+      continue;
+    b->x += b->vx * dt;
+    b->y += b->vy * dt;
+    int tx = (int)floorf(b->x);
+    int ty = (int)floorf(b->y);
+    if (tx < 0 || ty < 0 || tx >= MAP_W || ty >= MAP_H || is_solid(tx, ty)) {
+      b->active = 0;
+    }
+  }
 }
 
 static void render(Game *g) {
@@ -309,7 +417,7 @@ static void render(Game *g) {
 
   erase();
   box(stdscr, 0, 0);
-  mvprintw(0, 2, "Terminal-Force | Move: A/D | Jump: K | Quit: Q ");
+  mvprintw(0, 2, "Terminal-Force | Move: A/D | Jump: K | Shoot: J | Quit: Q ");
 
   if (g->view_w <= 0 || g->view_h <= 0) {
     refresh();
@@ -335,6 +443,27 @@ static void render(Game *g) {
   int spy = (int)floorf(g->py) - g->camy + 1;
   if (spx >= 1 && spx < g->w - 1 && spy >= 1 && spy < g->h - 1) {
     mvaddch(spy, spx, '@');
+  }
+
+  // Draw bullets
+  for (int i = 0; i < MAX_BULLETS; ++i) {
+    Bullet *b = &g_bullets[i];
+    if (!b->active)
+      continue;
+    int sx = (int)floorf(b->x) - g->camx + 1;
+    int sy = (int)floorf(b->y) - g->camy + 1;
+    if (sx >= 1 && sx < g->w - 1 && sy >= 1 && sy < g->h - 1) {
+      char ch = '*';
+      if (fabsf(b->vx) > fabsf(b->vy))
+        ch = '-';
+      else if (fabsf(b->vy) > fabsf(b->vx))
+        ch = '|';
+      else if ((b->vx > 0 && b->vy < 0) || (b->vx < 0 && b->vy > 0))
+        ch = '/';
+      else
+        ch = '\\';
+      mvaddch(sy, sx, ch);
+    }
   }
 
   // Grounded indicator
